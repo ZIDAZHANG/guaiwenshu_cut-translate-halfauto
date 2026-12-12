@@ -43,6 +43,9 @@ def _start_pipeline(project: Project, steps: list[str]):
     manager = _server().manager
     if manager.active(project.id, ("pipeline",)):
         raise HTTPException(409, "这个项目的自动流程已经在运行。")
+    chosen = settings_module.load()["translate"]
+    if not (chosen["engine"] == "api" and chosen.get("ai_review", True)):
+        steps = [step for step in steps if step != "review"]      # AI review needs an online model: do not show a step that will not run
     return manager.start("pipeline", "自动处理", project, lambda job: jobs_module.pipeline(project, job, steps), heavy=True, steps=steps)
 
 

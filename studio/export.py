@@ -77,7 +77,10 @@ async def export_video(project: Project, job, *, kind: str, height: int | None, 
             elif video["display_width"] % 2 or video["display_height"] % 2:
                 filters.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
             filters.append("format=yuv420p")
-            command = [ffmpeg, "-y", "-i", source, "-map", f"0:{video['index']}", "-vf", ",".join(filters), *media.video_encoder_args(ffmpeg, preview=False, prefer=encoder)]
+            # every frame keeps the exact time it has in the original (no rounding to an even frame rate), so picture, sound and
+            # subtitles stay where they were also for files with an uneven frame rhythm
+            command = [ffmpeg, "-y", "-i", source, "-map", f"0:{video['index']}", "-vf", ",".join(filters), "-fps_mode", "passthrough", "-enc_time_base", "-1",
+                       *media.video_encoder_args(ffmpeg, preview=False, prefer=encoder)]
             if audio_index is not None:
                 audio = next(a for a in info["audio"] if a["index"] == audio_index)
                 command += ["-map", f"0:{audio_index}"] + (["-c:a", "copy"] if audio["codec"] in ("aac", "mp3") else ["-c:a", "aac", "-b:a", "192k"])
@@ -106,4 +109,4 @@ async def export_video(project: Project, job, *, kind: str, height: int | None, 
             partial.unlink(missing_ok=True)
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    return {"file": str(target), "folder": str(target.parent), "notes": notes, "encoder": "显卡" if kind == "burn" and encoder != "cpu" and media.nvenc_available(ffmpeg) else "处理器"}
+    return {"file": str(target), "folder": str(target.parent), "notes": notes, "encoder": "不重新编码" if kind != "burn" else "显卡" if encoder != "cpu" and media.nvenc_available(ffmpeg) else "处理器"}

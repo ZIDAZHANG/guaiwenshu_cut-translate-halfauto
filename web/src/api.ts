@@ -107,6 +107,7 @@ export interface AppInfo {
   projects: { id: string; name: string; dir: string; opened: number; duration_ms: number; source: string }[];
   jobs: Job[];
   fonts: { name: string; label: string }[];
+  models: { asr: boolean; llm: boolean };
 }
 
 export interface ChangeEvent {

@@ -21,6 +21,7 @@ interface State {
   issueSummary: IssueSummary;
   terms: Term[];
   jobs: Record<string, Job>;
+  models: { asr: boolean; llm: boolean };
   selection: string[];
   anchor: string | null;
   editing: { id: string; field: "source" | "target" } | null;
@@ -61,6 +62,7 @@ export const useApp = create<State>((set, get) => ({
   issueSummary: emptySummary,
   terms: [],
   jobs: {},
+  models: { asr: false, llm: false },
   selection: [],
   anchor: null,
   editing: null,
@@ -83,7 +85,7 @@ export const useApp = create<State>((set, get) => ({
     const app = await api<AppInfo>("/app");
     const jobs = { ...get().jobs };
     for (const job of app.jobs) jobs[job.id] = job;
-    set({ app, jobs });
+    set({ app, jobs, models: app.models });
   },
 
   showProject: (full) => {
@@ -154,6 +156,8 @@ export const useApp = create<State>((set, get) => ({
       state.applyChange(message as ChangeEvent);
     } else if (message.type === "project" && state.project && message.project.id === state.project.id) {
       set({ project: { ...message.project, history: state.project.history } });
+    } else if (message.type === "models") {
+      set({ models: message.models });
     } else if (message.type === "hello") {
       const jobs = { ...state.jobs };
       for (const job of message.jobs as Job[]) jobs[job.id] = job;

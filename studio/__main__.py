@@ -7,6 +7,7 @@ import socket
 import sys
 import threading
 import time
+import traceback
 
 import uvicorn
 
@@ -57,5 +58,25 @@ def main() -> int:
     return 0
 
 
+def run() -> int:
+    """Started by double-click there is no console: give libraries somewhere to write, and never fail without a word."""
+    from . import paths
+    logs = paths.app_data() / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    if sys.stdout is None or sys.stderr is None:
+        stream = open(logs / "console.log", "a", encoding="utf-8", buffering=1)
+        sys.stdout = sys.stdout or stream
+        sys.stderr = sys.stderr or stream
+    try:
+        return main()
+    except Exception as exc:  # noqa: BLE001 - the last resort: record it and tell the user in a message box
+        with open(logs / "startup.log", "a", encoding="utf-8") as handle:
+            handle.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}]\n{traceback.format_exc()}")
+        if sys.platform == "win32":
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, f"烤肉工作台没能启动：\n\n{type(exc).__name__}: {exc}\n\n详细记录在：\n{logs / 'startup.log'}", "烤肉工作台", 0x10)
+        return 1
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run())

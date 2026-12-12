@@ -49,15 +49,31 @@ export function Home() {
     }
   };
 
-  const detect = async () => {
-    setBusy(true);
+  const [searching, setSearching] = useState(false);
+  const detect = async (unasked = false) => {
+    const { toast, loadApp } = useApp.getState();
+    setSearching(true);
     try {
       await api("/settings/detect", "POST", {});
-      await useApp.getState().loadApp();
+      await loadApp();
+      const left = (useApp.getState().app?.settings.environment ?? []).filter((item: any) => !item.ok);
+      if (!left.length) toast("需要的工具和模型都找到了，可以开始了。", "ok");
+      else if (!unasked) toast(`还没找到：${left.map((item: any) => item.label).join("、")}。点“手动指定”可以自己选。`, "error");
+    } catch (error) {
+      toast((error as Error).message, "error");
     } finally {
-      setBusy(false);
+      setSearching(false);
     }
   };
+
+  useEffect(() => {
+    // first start: look for FFmpeg and the models once without being asked, so most people never see a settings page
+    if (missing.length && !sessionStorage.getItem("roast-looked")) {
+      sessionStorage.setItem("roast-looked", "1");
+      void detect(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     // the desktop window passes real paths of dropped files (a plain browser page is not allowed to see them)
@@ -132,8 +148,8 @@ export function Home() {
                 </div>
               ))}
             </div>
-            <button className="btn" disabled={busy} onClick={detect}>
-              <Wand2 /> 自动查找
+            <button className="btn" disabled={busy || searching} onClick={() => detect()}>
+              <Wand2 /> {searching ? "正在这台电脑上查找…" : "自动查找"}
             </button>
             <button className="btn" onClick={() => useApp.getState().set({ dialog: "settings" })}>
               手动指定…

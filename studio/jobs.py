@@ -146,6 +146,8 @@ class Jobs:
                         item["status"] = "stopped"
                 job.ended = time.time()
                 job.update(force=True)
+                if heavy:
+                    models_changed(self.hub)          # stopping a job may have ended a model's process
                 if project is not None:
                     self.hub.publish({"type": "project", "project": project.summary()})
         task = asyncio.get_running_loop().create_task(run())
@@ -170,6 +172,44 @@ class Jobs:
     def cancel_all(self) -> None:
         for job in self.active():
             self.cancel(job.id)
+
+
+# --------------------------------------------------------------------------- models held in graphics memory
+
+IDLE_RELEASE_SECONDS = 180
+
+
+def models_state() -> dict:
+    """Which models are loaded right now (they hold graphics memory while they are)."""
+    return {"asr": recognizer.running(), "llm": llm.local_server.running()}
+
+
+def models_changed(hub: Hub) -> None:
+    hub.publish({"type": "models", "models": models_state()})
+
+
+def release_models(hub: Hub) -> dict:
+    recognizer.stop()
+    llm.local_server.stop()
+    models_changed(hub)
+    return models_state()
+
+
+async def release_when_idle(manager: "Jobs") -> None:
+    """Give the graphics memory back once nothing has used a model for a few minutes. They load again on demand."""
+    while True:
+        await asyncio.sleep(20)
+        if manager.active(kinds=("pipeline", "translate", "recognise", "review")):
+            continue
+        now, changed = time.monotonic(), False
+        if recognizer.running() and now - recognizer.last_used > IDLE_RELEASE_SECONDS:
+            recognizer.stop()
+            changed = True
+        if llm.local_server.running() and now - llm.local_server.last_used > IDLE_RELEASE_SECONDS:
+            await asyncio.to_thread(llm.local_server.stop)
+            changed = True
+        if changed:
+            models_changed(manager.hub)
 
 
 # --------------------------------------------------------------------------- what changed, as the window needs it
@@ -241,7 +281,9 @@ async def _load_recognizer(job: Job, settings: dict) -> dict:
         llm.local_server.stop()                  # make room on the graphics card; it is started again when needed
     job.on_cancel.append(recognizer.stop)
     job.update(message="正在加载识别模型…", force=True)
-    return await asyncio.to_thread(recognizer.ensure, model, settings["asr"].get("device", "auto"), job.cancel)
+    loaded = await asyncio.to_thread(recognizer.ensure, model, settings["asr"].get("device", "auto"), job.cancel)
+    models_changed(job.hub)
+    return loaded
 
 
 async def recognise(project: Project, job: Job, settings: dict) -> dict:
@@ -276,6 +318,7 @@ async def recognise(project: Project, job: Job, settings: dict) -> dict:
                        message=f"识别语音… {media_clock(block['start'])} / {media_clock(duration)}（{loaded.get('device', '')}）")
         segments = await asyncio.to_thread(recognizer.transcribe, wav, block["start"], block["end"], language=language, prompt=settings["asr"].get("prompt", ""),
                                            cancel=job.cancel, on_progress=progress)
+        recognizer.last_used = time.monotonic()
         cues = segment.settle(segment.build_cues(segments, peaks=peaks, terms=terms, language=language, floor=block["start"], ceiling=block["end"]),
                               floor=block["start"], ceiling=block["end"])
         if cues:
@@ -329,13 +372,21 @@ async def translate_some(project: Project, job: Job, settings: dict, cue_ids: li
         gpu = settings_module.gpu_info()
         if gpu is None or gpu["free_mb"] < 11000:
             recognizer.stop()                          # the translation model needs the graphics memory the recogniser holds
+    local = settings["translate"]["engine"] == "local" and not settings["translate"]["local"].get("endpoint")
+    if local:
+        # a cancelled request would otherwise keep the model generating: stopping the server ends it at once
+        job.on_cancel.append(llm.local_server.stop)
     engine = await translate.make_engine(settings, job.cancel, lambda text: job.update(message=text, force=True))
+    job.update(message="正在翻译…", force=True)
+    models_changed(job.hub)
     try:
         return await translate.translate_cues(project, engine, cue_ids, cancel=job.cancel, label=label, undoable=undoable,
                                               report=lambda value, text: job.update(progress=base + (1 - base) * value, message=text),
                                               on_change=lambda change: job.hub.publish(change_event(project, change)))
     finally:
         await engine.close()
+        llm.local_server.last_used = time.monotonic()
+        models_changed(job.hub)
 
 
 async def review_some(project: Project, job: Job, settings: dict, cue_ids: list[str] | None) -> dict:

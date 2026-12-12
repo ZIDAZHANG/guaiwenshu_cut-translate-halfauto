@@ -44,6 +44,7 @@ function TopBar() {
   const project = useApp((state) => state.project)!;
   const jobs = useApp((state) => state.jobs);
   const cueCount = useApp((state) => state.cues.length);
+  const reached = useApp((state) => (state.cues.length ? state.cues[state.cues.length - 1].end : 0));
   const [renaming, setRenaming] = useState(false);
   const running = activeJobs(jobs, project.id);
   const pipeline = running.find((job) => job.kind === "pipeline");
@@ -55,7 +56,11 @@ function TopBar() {
     const step = pipeline?.steps.find((item) => item.key === key);
     if (step?.status === "running") return { state: "running", progress: step.progress };
     if (project.stages[key] === "done") return { state: "done", progress: 1 };
-    if (project.stages[key] === "partial") return { state: "stopped", progress: 0 };
+    if (project.stages[key] === "partial") {
+      // how far it got before it was stopped: recognition by the time reached, translation by the lines done
+      const share = key === "asr" ? reached / Math.max(1, project.media?.duration_ms ?? 0) : key === "translate" ? project.translated_count / Math.max(1, project.cue_count) : 0;
+      return { state: "stopped", progress: Math.min(1, share) };
+    }
     return { state: "waiting", progress: 0 };
   };
 
@@ -88,7 +93,7 @@ function TopBar() {
                 {state === "done" ? <Check /> : state === "running" ? <Loader className="spin" /> : null}
                 <span>
                   {stage.label}
-                  {state === "running" ? ` ${Math.round(progress * 100)}%` : ""}
+                  {state === "running" ? ` ${Math.round(progress * 100)}%` : state === "stopped" ? ` 做到 ${Math.round(progress * 100)}%` : ""}
                 </span>
               </div>
             </div>
@@ -131,9 +136,19 @@ function StatusBar() {
   const jobs = useApp((state) => state.jobs);
   const summary = useApp((state) => state.issueSummary);
   const gpu = useApp((state) => state.app?.settings.gpu);
+  const models = useApp((state) => state.models);
   const running = activeJobs(jobs, project.id);
-  const current: Job | undefined = running.find((job) => job.status === "running") ?? running[0];
-  const waiting = running.length - (current ? 1 : 0);
+  const held = [models.asr ? "识别模型" : "", models.llm ? "翻译模型" : ""].filter(Boolean).join("和");
+  const release = async () => {
+    try {
+      await api("/models/release", "POST");
+    } catch (error) {
+      useApp.getState().toast((error as Error).message, "error");
+    }
+  };
+  // the automatic run is what the user is waiting for, so it is the one shown; other work is counted beside it
+  const current: Job | undefined = running.find((job) => job.status === "running" && job.kind === "pipeline") ?? running.find((job) => job.status === "running") ?? running[0];
+  const others = running.length - (current ? 1 : 0);
   return (
     <div className="status">
       {current ? (
@@ -145,7 +160,7 @@ function StatusBar() {
           <div className={`bar ${current.progress === null || current.status === "queued" ? "indeterminate" : ""}`}>
             <i style={{ width: `${(current.progress ?? 0) * 100}%` }} />
           </div>
-          {waiting > 0 && <span>另有 {waiting} 项在排队</span>}
+          {others > 0 && <span>另有 {others} 项任务</span>}
           <button className="btn ghost icon" style={{ height: 22, width: 22 }} title="停止这项任务（已完成的部分会保留）" onClick={() => useApp.getState().cancelJob(current.id)}>
             <X />
           </button>
@@ -160,6 +175,14 @@ function StatusBar() {
         {project.cue_count} 条字幕 · 已翻译 {project.translated_count}
         {summary.cues ? ` · ${summary.cues} 条需要看看` : ""}
       </span>
+      {held && !current && (
+        <span className="row" style={{ gap: 4 }} title="模型留在显存里，下次用不必重新加载；空闲 3 分钟后会自动释放">
+          {held}占用显存中
+          <button className="btn ghost" style={{ height: 20, padding: "0 6px", fontSize: 12 }} onClick={release}>
+            立即释放
+          </button>
+        </span>
+      )}
       {gpu && <span title="识别和本机翻译使用这块显卡">{gpu.name.replace("NVIDIA GeForce ", "")}</span>}
     </div>
   );

@@ -32,7 +32,9 @@ _open: dict[str, Project] = {}
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     hub.loop = asyncio.get_running_loop()
+    reaper = asyncio.create_task(jobs_module.release_when_idle(manager))
     yield
+    reaper.cancel()
     manager.cancel_all()
     recognizer.stop()
     llm.local_server.stop()
@@ -52,6 +54,10 @@ async def same_origin_only(request: Request, call_next):
     response = await call_next(request)
     if request.url.path.startswith("/api"):
         response.headers["Cache-Control"] = "no-store"
+    elif not request.url.path.startswith("/assets/"):
+        # the page itself is always re-checked, so an updated program never runs with a stale interface;
+        # the files it names carry a content hash and may be cached for good
+        response.headers["Cache-Control"] = "no-cache"
     return response
 
 
@@ -80,7 +86,16 @@ def adopt(opened: Project) -> Project:
 
 @app.get("/api/app")
 async def app_state():
-    return {"version": __version__, "settings": settings_module.public(), "projects": store.registry(), "jobs": manager.listing(), "fonts": subs.font_families()}
+    return {"version": __version__, "settings": settings_module.public(), "projects": store.registry(), "jobs": manager.listing(), "fonts": subs.font_families(),
+            "models": jobs_module.models_state()}
+
+
+@app.post("/api/models/release")
+async def release_models():
+    """Unload the recognition and translation models now, to give the graphics memory back."""
+    if manager.active(kinds=("pipeline", "translate", "recognise", "review")):
+        raise HTTPException(409, "还有识别或翻译任务在运行，先停止它们。")
+    return {"models": await asyncio.to_thread(jobs_module.release_models, hub)}
 
 
 @app.put("/api/settings")

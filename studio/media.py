@@ -65,7 +65,9 @@ def probe(ffprobe: str, path: str | Path) -> dict:
     zero = _number(video.get("start_time"), format_start) if video else min([_number(a.get("start_time"), format_start) for a in audios] or [format_start])
     info: dict = {"path": str(path), "container": fmt.get("format_name", ""), "size": int(_number(fmt.get("size"), 0) or 0),
                   "format_start": format_start, "zero": zero, "video": None, "audio": [], "subtitles": []}
-    end = format_start + (_number(fmt.get("duration"), 0.0) or 0.0)
+    length = _number(fmt.get("duration"), 0.0) or 0.0
+    # Matroska stores where the last frame ends on the file's own clock, other containers how long the content is
+    end = length if "matroska" in fmt.get("format_name", "") and length > format_start else format_start + length
     if video:
         rotation = 0
         for side in video.get("side_data_list", []) or []:
@@ -151,7 +153,8 @@ def run_ffmpeg(command: list[str], *, duration_ms: int = 0, on_progress: Progres
     command = [command[0], "-hide_banner", "-nostdin", "-nostats", "-progress", "pipe:1", *command[1:]]
     log_handle = open(log_path, "ab") if log_path else subprocess.DEVNULL
     try:
-        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=log_handle if log_path else subprocess.PIPE, cwd=cwd, creationflags=HIDDEN)
+        from . import procs
+        process = procs.adopt(subprocess.Popen(command, stdout=subprocess.PIPE, stderr=log_handle if log_path else subprocess.PIPE, cwd=cwd, creationflags=HIDDEN))
     except OSError as exc:
         raise MediaError(f"无法启动 FFmpeg：{exc}") from exc
     tail: list[bytes] = []

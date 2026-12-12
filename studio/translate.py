@@ -7,6 +7,7 @@ same, which lets the user keep editing while a long translation runs.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import threading
@@ -59,6 +60,17 @@ def missing_terms(source: str, target: str, terms: list[dict]) -> list[dict]:
     return missing
 
 
+async def interruptible(work: Awaitable, cancel: threading.Event):
+    """Await `work`, but give up the moment the job is cancelled (a model call can take minutes)."""
+    task = asyncio.ensure_future(work)
+    while not task.done():
+        if cancel.is_set():
+            task.cancel()
+            raise Cancelled()
+        await asyncio.wait([task], timeout=0.2)
+    return task.result()
+
+
 class Engine:
     """What a translation backend has to do: translate lines in order, given context lines and the glossary.
     `previous` holds the renderings the user asked to have redone, so the engine does not hand the same ones back."""
@@ -82,6 +94,7 @@ class SakuraEngine(Engine):
     def __init__(self, base_url: str, model_name: str) -> None:
         self.url, self.version = base_url, llm.sakura_version(model_name)
         self.client = llm.http_client()
+        self._renderings: dict[str, list[str]] = {}
 
     async def close(self) -> None:
         await self.client.aclose()
@@ -117,9 +130,33 @@ class SakuraEngine(Engine):
             joined = " ".join(await self._ask(lines, terms, context, penalty))
         return [joined]
 
+    async def _own_renderings(self, term: dict) -> list[str]:
+        """How the model itself words this term (asked once per term). A model without a glossary input tends to
+        rephrase even a rendering that was put into the text; where its own wording shows up, the glossary's is put in."""
+        if term["source"] not in self._renderings:
+            wanted = re.split(r"[/／|｜]", term["target"])[0].strip()
+            found = []
+            for probe in (term["source"], wanted):
+                answer = " ".join(await self._ask([probe], [], [])).strip(" 。．.！!？?，,、")
+                if answer and answer != wanted and len(answer) >= 2 and answer not in found:
+                    found.append(answer)
+            self._renderings[term["source"]] = sorted(found, key=len, reverse=True)
+        return self._renderings[term["source"]]
+
+    async def _apply_glossary(self, line: str, text: str, terms: list[dict]) -> str:
+        for term in missing_terms(line, text, terms):
+            wanted = re.split(r"[/／|｜]", term["target"])[0].strip()
+            for own in await self._own_renderings(term):
+                if own in text:
+                    text = text.replace(own, wanted)
+                    break
+        return text
+
     async def translate(self, lines: list[str], context: list[tuple[str, str]], terms: list[dict], notes: str, previous: list[str] | None = None) -> list[str]:
         result = await self._lines(lines, context, terms)
         for index, line in enumerate(lines):
+            if missing_terms(line, result[index], terms):
+                result[index] = await self._apply_glossary(line, result[index], terms)
             # A line is tried again, a little less cautiously each time, when it ignored the glossary or — on an explicit
             # "translate again" — came back exactly as the rendering the user was not happy with.
             def acceptable(text: str) -> bool:
@@ -128,6 +165,8 @@ class SakuraEngine(Engine):
                 continue
             for temperature in (0.4, 0.7, 0.9):
                 retry = " ".join(await self._ask([line], terms, context + list(zip(lines[:index], result[:index])), temperature=temperature))
+                if missing_terms(line, retry, terms):
+                    retry = await self._apply_glossary(line, retry, terms)
                 if acceptable(retry):
                     result[index] = retry
                     break
@@ -243,7 +282,7 @@ async def translate_cues(project: Project, engine: Engine, cue_ids: list[str] | 
         first = batch[0]["position"]
         context = [(_one_line(cue["source"]), translated.get(cue["id"], cue["target"])) for cue in cues[max(0, first - API_CONTEXT):first] if cue["source"].strip()]
         redo = [item["target"].strip() for item in batch] if wanted is not None else None      # an explicit "again": not the same answer
-        results = await engine.translate([item["source"] for item in batch], context, terms, notes, redo)
+        results = await interruptible(engine.translate([item["source"] for item in batch], context, terms, notes, redo), cancel)
         if cancel.is_set():
             raise Cancelled()
         current = project.get([item["id"] for item in batch])
@@ -275,7 +314,7 @@ async def review_cues(project: Project, engine: Engine, cue_ids: list[str] | Non
         if cancel.is_set():
             raise Cancelled()
         batch = cues[start:start + REVIEW_BATCH]
-        issues = await engine.review([(_one_line(cue["source"]), _one_line(cue["target"])) for cue in batch], terms, notes)
+        issues = await interruptible(engine.review([(_one_line(cue["source"]), _one_line(cue["target"])) for cue in batch], terms, notes), cancel)
         rows = [{"cue_id": batch[issue["index"]]["id"], "rule": "ai", "message": issue["message"], "suggestion": issue["suggestion"],
                  "of": text_hash(batch[issue["index"]]["source"].strip() + "\n" + batch[issue["index"]]["target"].strip())} for issue in issues]
         project.set_ai_issues([cue["id"] for cue in batch], rows)

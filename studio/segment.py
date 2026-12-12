@@ -25,6 +25,7 @@ SOFT_BREAK = "、，,；;"
 PUNCTUATION = SENTENCE_END + SOFT_BREAK + " 　「」『』（）()・"
 MAX_DURATION = 7000
 MAX_MASS = 36              # characters (not counting punctuation) a cue may hold before it is cut
+MIN_MASS = 4               # fewer characters than this do not stand as a cue of their own after a short pause
 STEP = 10                  # ms per waveform value
 PAUSE = 40                 # frames of quiet that can separate two cues (400 ms)
 LONG_PAUSE = 100           # frames of quiet that always do (1 s)
@@ -166,6 +167,8 @@ def boundaries(text: str, words: list[dict], language: str) -> dict[int, int]:
                 allowed[following] = 2
             elif char in SOFT_BREAK:
                 allowed[following] = max(1, allowed.get(following, 0))
+            elif char in " 　" and index and ord(text[index - 1]) > 0x2E7F and ord(text[following]) > 0x2E7F:
+                allowed[following] = 2          # between Japanese words a space is where the recogniser left out a full stop
     return {offset: strength for offset, strength in allowed.items() if 0 < offset < len(text)}
 
 
@@ -213,6 +216,23 @@ def _cut_by_sound(text: str, words: list[dict], first: int, last: int, sound: So
             offset, island = cut_offset, cut_island
     if not pieces:
         pieces = [{"text": text, "islands": islands}]
+    index = 0
+    while len(pieces) > 1 and index < len(pieces):       # a fragment of a few characters joins its nearer neighbour, unless the speaker really stopped
+        piece = pieces[index]
+        if int(_mass(piece["text"])[-1]) >= MIN_MASS:
+            index += 1
+            continue
+        before = piece["islands"][0][0] - pieces[index - 1]["islands"][-1][1] if index else LONG_PAUSE
+        after = pieces[index + 1]["islands"][0][0] - piece["islands"][-1][1] if index + 1 < len(pieces) else LONG_PAUSE
+        if min(before, after) >= LONG_PAUSE:
+            index += 1
+            continue
+        if before <= after:
+            pieces[index - 1] = {"text": pieces[index - 1]["text"] + piece["text"], "islands": pieces[index - 1]["islands"] + piece["islands"]}
+            del pieces[index]
+        else:
+            pieces[index + 1] = {"text": piece["text"] + pieces[index + 1]["text"], "islands": piece["islands"] + pieces[index + 1]["islands"]}
+            del pieces[index]
     result = []
     for piece in pieces:
         result += _cut_long(piece, sound, language)
@@ -233,7 +253,8 @@ def _cut_long(piece: dict, sound: Sound, language: str) -> list[dict]:
     options = sentence or [offset for offset in allowed if min(mass[offset], total - mass[offset]) >= 5]
     if not options:
         return [piece]
-    best = min(options, key=lambda offset: abs(mass[offset] - total / 2) - 4 * allowed[offset])
+    # the most even cut, but a comma is worth a clearly uneven one: a clause kept whole reads and translates better
+    best = min(options, key=lambda offset: abs(mass[offset] - total / 2) - max(4.0, 0.3 * total) * allowed[offset])
     voiced_total = sum(end - start for start, end in islands)
     moment = sound.softest(_time_at(mass[best] / total, islands)) if voiced_total else islands[0][0]
     moment = min(max(moment, islands[0][0] + 20), islands[-1][1] - 20)

@@ -15,7 +15,7 @@ from pathlib import Path
 
 import httpx
 
-from . import paths, settings as settings_module
+from . import paths, procs, settings as settings_module
 from .media import HIDDEN, Cancelled
 
 SAKURA_SYSTEM_09 = "你是一个轻小说翻译模型，可以流畅通顺地以日本轻小说的风格将日文翻译成简体中文，并联系上下文正确使用人称代词，不擅自添加原文中没有的代词。"
@@ -33,6 +33,67 @@ def _free_port() -> int:
         return probe.getsockname()[1]
 
 
+VRAM_HEADROOM_MB = 1500             # left free on the card for the desktop, the player and other programs
+CONTEXT_TOKENS = 2048               # one request at a time: a batch of lines with its context needs well under this
+
+
+def gguf_shape(model: Path) -> tuple[int, int]:
+    """(layers, embedding width) from the GGUF header; (32, 4096) when it cannot be read."""
+    import struct
+    sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    found: dict[str, int] = {}
+    try:
+        with open(model, "rb") as handle:
+            def number(fmt: str) -> int:
+                return struct.unpack("<" + fmt, handle.read(struct.calcsize(fmt)))[0]
+
+            def text() -> str:
+                return handle.read(number("Q")).decode("utf-8", "replace")
+
+            def skip(kind: int) -> None:
+                if kind == 8:
+                    handle.seek(number("Q"), 1)
+                elif kind == 9:
+                    inner, count = number("I"), number("Q")
+                    if inner in sizes:
+                        handle.seek(sizes[inner] * count, 1)
+                    else:
+                        for _ in range(count):
+                            skip(inner)
+                else:
+                    handle.seek(sizes[kind], 1)
+            if handle.read(4) == b"GGUF":
+                number("I")
+                number("Q")
+                for _ in range(min(number("Q"), 4000)):
+                    key, kind = text(), number("I")
+                    name = key.rsplit(".", 1)[-1]
+                    if name in ("block_count", "embedding_length") and kind in (4, 5, 10, 11):
+                        found[name] = int(number({4: "I", 5: "i", 10: "Q", 11: "q"}[kind]))
+                        if len(found) == 2:
+                            break
+                    else:
+                        skip(kind)
+    except (OSError, struct.error, KeyError):
+        pass
+    return found.get("block_count", 32), found.get("embedding_length", 4096)
+
+
+def layers_for(size_bytes: int, shape: tuple[int, int], free_mb: float, wanted: int) -> int:
+    """Layers that fit in `free_mb` of graphics memory; `wanted` (the setting, "all" by default) when everything fits.
+
+    What the server holds on the card, as measured with llama.cpp's Vulkan backend: the weights of the layers placed
+    there (the file size spread over the layers), the context cache (2 × layers × context × width × 2 bytes — 1.6 GB
+    for a 13B model at 2048 tokens) and about 2.4 GB the backend keeps for itself. Asking for more than is free does
+    not fail: Windows quietly spills into ordinary memory and everything becomes many times slower, so the count is
+    cut to what fits with room to spare for the desktop."""
+    layers, width = shape
+    per_layer_mb = size_bytes / 1048576 * 0.96 / (layers + 1)
+    fixed_mb = 2 * layers * CONTEXT_TOKENS * width * 2 / 1048576 + 2400
+    fit = int((free_mb - VRAM_HEADROOM_MB - fixed_mb) / per_layer_mb)
+    return wanted if fit >= layers + 1 else max(0, fit)
+
+
 class LocalServer:
     """One llama-server child process for the configured GGUF, started when first needed."""
 
@@ -41,6 +102,7 @@ class LocalServer:
         self.signature: tuple | None = None
         self.url = ""
         self.lock = threading.Lock()
+        self.last_used = 0.0
         self.log_path = paths.app_data() / "logs" / "llama-server.log"
 
     def running(self) -> bool:
@@ -61,15 +123,12 @@ class LocalServer:
         gpu = settings_module.gpu_info()
         if gpu is None:
             return 0
-        need_mb = model.stat().st_size / 1048576 * 1.12 + 900
-        if gpu["free_mb"] >= need_mb:
-            return wanted
-        share = max(0.0, (gpu["free_mb"] - 1400) / need_mb)
-        return int(48 * share)                      # fewer layers on the card: slower, but it runs
+        return layers_for(model.stat().st_size, gguf_shape(model), gpu["free_mb"], wanted)
 
     def ensure(self, executable: str, model: str, gpu_layers: int, cancel: threading.Event | None = None) -> str:
         with self.lock:
             signature = (executable, model)
+            self.last_used = time.monotonic()
             if self.running() and self.signature == signature:
                 return self.url
             self.stop()
@@ -80,8 +139,9 @@ class LocalServer:
             port = _free_port()
             layers = self.layers_that_fit(Path(model), gpu_layers)
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
-            command = [executable, "-m", model, "-c", "4096", "-ngl", str(layers), "--host", "127.0.0.1", "--port", str(port), "-np", "2", "-cb", "--log-disable"]
-            self.process = subprocess.Popen(command, cwd=str(Path(executable).parent), stdout=open(self.log_path, "ab"), stderr=subprocess.STDOUT, creationflags=HIDDEN)
+            command = [executable, "-m", model, "-c", str(CONTEXT_TOKENS), "-ngl", str(layers), "--host", "127.0.0.1", "--port", str(port), "-np", "1", "--log-disable"]
+            self.process = procs.adopt(subprocess.Popen(command, cwd=str(Path(executable).parent), stdout=open(self.log_path, "ab"), stderr=subprocess.STDOUT,
+                                                        creationflags=HIDDEN))
             self.signature, self.url, self.layers = signature, f"http://127.0.0.1:{port}", layers
             deadline = time.monotonic() + 300
             while time.monotonic() < deadline:
@@ -92,10 +152,10 @@ class LocalServer:
                     self.signature = None
                     raise LlmError(f"翻译模型没有启动成功（可能是显存或内存不够）。详细记录在 {self.log_path}")
                 try:
-                    reply = httpx.get(self.url + "/health", timeout=2)
+                    reply = httpx.get(self.url + "/health", timeout=2, trust_env=False)
                     if reply.status_code == 200 and reply.json().get("status", "ok") in ("ok", "no slot available"):
                         return self.url
-                    if reply.status_code == 404 and httpx.get(self.url + "/v1/models", timeout=2).status_code == 200:
+                    if reply.status_code == 404 and httpx.get(self.url + "/v1/models", timeout=2, trust_env=False).status_code == 200:
                         return self.url
                 except (httpx.HTTPError, ValueError):
                     pass

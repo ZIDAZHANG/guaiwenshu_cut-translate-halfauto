@@ -8,11 +8,12 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Callable, Iterator
 
-from . import paths
+from . import paths, procs
 from .media import HIDDEN, Cancelled, MediaError
 
 
@@ -21,6 +22,7 @@ class Recognizer:
         self.process: subprocess.Popen | None = None
         self.loaded: dict = {}
         self.lock = threading.Lock()             # one request at a time
+        self.last_used = 0.0
         self.log_path = paths.app_data() / "logs" / "recognition.log"
 
     # ---- process
@@ -29,8 +31,9 @@ class Recognizer:
         env = os.environ.copy()
         env["PYTHONPATH"] = str(paths.REPO_DIR) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
         python = sys.executable.replace("pythonw.exe", "python.exe")
-        self.process = subprocess.Popen([python, "-X", "utf8", "-m", "studio.asr_worker"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        stderr=open(self.log_path, "ab"), text=True, encoding="utf-8", cwd=str(paths.REPO_DIR), env=env, creationflags=HIDDEN)
+        self.process = procs.adopt(subprocess.Popen([python, "-X", "utf8", "-m", "studio.asr_worker"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                    stderr=open(self.log_path, "ab"), text=True, encoding="utf-8", cwd=str(paths.REPO_DIR), env=env,
+                                                    creationflags=HIDDEN))
         self.loaded = {}
         self._read(("ready",))
 
@@ -81,6 +84,7 @@ class Recognizer:
     def ensure(self, model: str, device: str = "auto", cancel: threading.Event | None = None) -> dict:
         """Make sure the worker runs with this model loaded. Returns {device, compute}."""
         with self.lock:
+            self.last_used = time.monotonic()
             if self.running() and self.loaded.get("model") == model:
                 return self.loaded
             if not self.running():
