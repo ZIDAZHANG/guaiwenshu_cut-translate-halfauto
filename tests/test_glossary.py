@@ -30,3 +30,17 @@ def test_a_word_with_a_fixed_translation_is_no_longer_suggested_but_its_misheari
 def test_katakana_that_always_carries_the_same_kanji_is_one_word():
     found = glossary.candidates(lines("かわいいモブウマ娘", "モブウマ娘が走る"), [])
     assert [item["word"] for item in found] == ["モブウマ娘"]
+
+
+def test_a_term_counts_only_where_it_stands_as_a_word():
+    """作ったわけです has the letters of たわけ in it; that is no reason to translate "fool"."""
+    terms = [{"id": "1", "source": "たわけ", "target": "蠢货", "note": "", "kind": "term"}]
+    assert glossary.terms_in("総合委員会を作ったわけですけれども", terms) == []
+    assert glossary.terms_in("作ったわけだ、このたわけが", terms) == terms
+    assert glossary.put_in("作ったわけだ、このたわけが", "たわけ", "蠢货") == "作ったわけだ、この蠢货が"
+
+
+def test_names_made_of_several_words_are_still_found():
+    terms = [{"id": "1", "source": "メジロアルダン", "target": "目白阿尔丹", "note": "", "kind": "term"},
+             {"id": "2", "source": "カツ丼", "target": "猪排盖饭", "note": "", "kind": "term"}]
+    assert glossary.terms_in("メジロアルダンさんとカツ丼を食べた", terms) == terms

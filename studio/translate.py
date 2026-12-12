@@ -103,7 +103,7 @@ class SakuraEngine(Engine):
         used = glossary.terms_in(text, terms)
         if self.version == "0.9":                      # this model has no glossary input: put the fixed renderings into the text
             for term in used:
-                text = text.replace(term["source"], re.split(r"[/／|｜]", term["target"])[0].strip())
+                text = glossary.put_in(text, term["source"], re.split(r"[/／|｜]", term["target"])[0].strip())
             return text, []
         return text, [(term["source"], term["target"], term["note"]) for term in used]
 

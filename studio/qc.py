@@ -31,6 +31,7 @@ RULES = {
     "low_confidence": ("warn", "识别把握不大"),
     "hallucination": ("warn", "可能是识别幻觉"),
     "no_speech": ("warn", "这段时间没有检测到人声"),
+    "unheard": ("info", "后面有人声但没有字幕"),
     "overlap": ("error", "和下一条时间重叠"),
     "too_short": ("warn", "显示时间太短"),
     "too_long": ("info", "显示时间过长"),
@@ -39,6 +40,7 @@ RULES = {
     "ai": ("warn", "AI 复查"),
 }
 MIN_DURATION = 500
+UNHEARD = 1000                     # ms of detected voice without any subtitle that is worth pointing out
 MAX_DURATION = 8000
 MAX_CPS = 9.0                      # Chinese characters per second a viewer can follow
 
@@ -125,6 +127,16 @@ def check(cues: list[dict], *, terms: list[dict], speech: list[list[int]] | None
             add(cue, "too_short", f"只显示 {duration / 1000:.2f} 秒。", "extend" if room - 80 > duration else None)
         elif duration > MAX_DURATION:
             add(cue, "too_long", f"显示了 {duration / 1000:.1f} 秒，考虑拆开。", "split")
+
+        # --- a voice nobody wrote down: between this cue and the next (for the first cue, also before it)
+        if speech and cue.get("source_by") == "asr":
+            windows = [(cue["end"], following["start"] if following else duration_ms or cue["end"])] + ([(0, cue["start"])] if index == 0 else [])
+            for left, right in windows:
+                # (the edge of the voice of a neighbouring cue does not count: only stretches of their own)
+                missed = sum(part for part in (min(right, end) - max(left, start) for start, end in speech if end > left and start < right) if part >= 300)
+                if missed >= UNHEARD:
+                    where = "这句之前" if right <= cue["start"] else "这句之后"
+                    add(cue, "unheard", f"{where}有大约 {missed / 1000:.1f} 秒听得到人声但没有字幕：可能漏了一句，也可能是别的语言或背景里的人声。")
 
         # --- stored AI findings, valid only while the text they were made for is unchanged
         for finding in (ai or {}).get(cue["id"], []):

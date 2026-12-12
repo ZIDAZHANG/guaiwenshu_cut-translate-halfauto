@@ -93,7 +93,7 @@ def test_recognition_doubts():
             make(2, 3000, 5000, "えっと。", "那个。", source_by="asr", asr={"prob": 0.41, "logprob": -0.3}),
             make(3, 6000, 8000, "はい。", "是。", source_by="asr", asr={"prob": 0.95, "logprob": -0.1}),
             make(4, 20000, 22000, "静かな所。", "安静的地方。", source_by="asr", asr={"prob": 0.95, "logprob": -0.1})]
-    findings = check(cues, speech=[[0, 9000]])
+    findings = check(cues, speech=[[0, 2100], [2900, 5100], [5900, 8100]])
     assert rules(findings, 1) == ["hallucination"] and rules(findings, 2) == ["low_confidence"]
     assert rules(findings, 3) == [] and rules(findings, 4) == ["no_speech"]
 
@@ -125,3 +125,13 @@ def test_ai_findings_last_only_while_the_text_is_unchanged():
 def test_summary_counts_by_severity():
     cues = [make(1, 0, 2600, "一。", ""), make(2, 2000, 4000, "カツ丼。", "盖浇饭。")]
     assert qc.summary(check(cues)) == {"error": 2, "warn": 1, "info": 0, "cues": 2}
+
+
+def test_a_voice_without_a_subtitle_is_pointed_out():
+    """A sentence the recogniser left out shows as voice that no cue covers."""
+    cues = [make(1, 2000, 4000, "おはようございます。", "早安。", source_by="asr"), make(2, 9000, 11000, "はい。", "是的。", source_by="asr")]
+    speech = [[300, 1600], [1900, 4100], [5200, 7400], [8900, 11100]]
+    found = check(cues, speech=speech, duration_ms=12000)
+    assert rules(found, 1) == ["unheard", "unheard"] and rules(found, 2) == []          # before the first cue, and between the two
+    assert "之后" in found["c1"][0]["message"] and "2.2 秒" in found["c1"][0]["message"] and "之前" in found["c1"][1]["message"]
+    assert check(cues, speech=[[1900, 4100], [4300, 5000], [8900, 11100]], duration_ms=12000) == {}       # under a second: a breath, a cough

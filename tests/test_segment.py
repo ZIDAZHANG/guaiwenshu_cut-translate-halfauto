@@ -58,7 +58,7 @@ def test_recognition_quality_travels_with_the_cue():
     segments = [{"start": 900, "end": 2400, "text": "", "logprob": -0.31, "no_speech": 0.02, "ratio": 1.1,
                  "words": [word(900, 1500, "おはよう", 0.5), word(1500, 2400, "ございます。", 0.9)]}]
     cue = segment.build_cues(segments, peaks=waveform(SPOKEN))[0]
-    assert cue["asr"] == {"logprob": -0.31, "no_speech": 0.02, "ratio": 1.1, "prob": 0.7}
+    assert cue["asr"] == {"logprob": -0.31, "no_speech": 0.02, "ratio": 1.1, "prob": 0.74}       # the mean over the characters of this cue
 
 
 def test_recognition_fixes_from_the_glossary_are_applied():
@@ -181,3 +181,83 @@ def test_a_long_pause_at_a_comma_starts_a_new_cue():
     peaks = waveform([(1000, 1800), (2500, 4600)])
     cues = segment.build_cues([{"start": 800, "end": 4500, "text": "もちろん、何か気になることでもあるのかな?", "words": []}], peaks=peaks)
     assert [(cue["start"], cue["end"], cue["source"]) for cue in cues] == [(1000, 1800, "もちろん、"), (2500, 4600, "何か気になることでもあるのかな?")]
+
+
+def spoken(chunks, start, end):
+    """Words as a recogniser reports them: these pieces of text spread evenly over [start, end)."""
+    total, at, words = sum(len(chunk.strip()) for chunk in chunks), start, []
+    for chunk in chunks:
+        until = at + (end - start) * len(chunk.strip()) / total
+        words.append(word(int(at), int(until), chunk))
+        at = until
+    return words
+
+
+def said(chunks, start, end):
+    return {"start": start, "end": end, "text": "".join(chunks).strip(), "words": spoken(chunks, start, end)}
+
+
+def test_a_segment_the_recogniser_ended_inside_a_phrase_is_joined_to_the_next():
+    """In running speech the recogniser's segments end anywhere, also between a verb and its ending."""
+    pieces = [said(["では", "本日", "始め"], 1000, 2500), said(["たい", "と", "思い", "ます"], 2500, 4000)]
+    cues = segment.build_cues(pieces, peaks=waveform([(1000, 4000)]))
+    assert [(cue["start"], cue["end"], cue["source"]) for cue in cues] == [(1000, 4000, "では本日始めたいと思います")]
+
+
+def test_running_speech_is_cut_after_a_finished_sentence_not_where_the_recogniser_stopped():
+    pieces = [said(["では", "本日", "17", "名", "という", "こと", "で", "始め"], 1000, 3400), said(["たい", "と", "思い", "ます", "皆さん", "こんにちは"], 3400, 6000)]
+    cues = segment.build_cues(pieces, peaks=waveform([(1000, 6000)]))
+    assert [cue["source"] for cue in cues] == ["では本日17名ということで始めたいと思います", "皆さんこんにちは"]
+    assert cues[0]["start"] == 1000 and cues[1]["end"] == 6000 and cues[0]["end"] == cues[1]["start"]
+    assert abs(cues[1]["start"] - 4630) <= 200          # where the recogniser heard 皆さん begin
+
+
+def test_two_sentences_with_a_stop_between_them_stay_apart():
+    pieces = [said(["かわいい", "から", "好き"], 1000, 2600), said(["最近", "発掘", "が", "著しい", "な"], 2600, 4700)]
+    cues = segment.build_cues(pieces, peaks=waveform([(1000, 2000), (3200, 4700)]))
+    assert [(cue["start"], cue["end"], cue["source"]) for cue in cues] == [(1000, 2000, "かわいいから好き"), (3200, 4700, "最近発掘が著しいな")]
+
+
+def test_a_space_written_inside_a_phrase_is_taken_out():
+    pieces = [said(["行動", "規範", "に", "従", " って", "言動", "いたし", "ましょう"], 1000, 4000)]
+    assert segment.build_cues(pieces, peaks=waveform([(1000, 4000)]))[0]["source"] == "行動規範に従って言動いたしましょう"
+
+
+def test_a_space_after_two_words_is_a_hesitation_not_a_sentence_break():
+    text = "録音録画しておりますので 画像 残したくない方はビデオを切って"
+    places = segment.boundaries(text, [], "ja")
+    assert places[text.index("画像")] == 2 and places[text.index("残し")] == 1
+
+
+def test_grammar_finds_the_sentence_ends_the_recogniser_did_not_mark():
+    text = "本日の会議の報告書をまとめますそちらにお答えを載せます"
+    assert segment.boundaries(text, [], "ja")[text.index("そちら")] == 2
+    going_on = "その左側に英語というものがありますのでそれを切り替えますとチャンネルが変わります"
+    assert 2 not in segment.boundaries(going_on, [], "ja").values()
+    assert segment.boundaries("おはようございます、トレーナーさん。", [], "ja") == {10: 1}          # a comma the recogniser wrote outranks the guess
+
+
+def test_a_noun_and_its_suru_are_one_word():
+    text = "会話を録音しております"
+    assert text.index("して") not in segment._japanese_starts(text)
+
+
+def test_word_times_that_do_not_fit_the_sound_are_not_used():
+    """The recogniser sometimes places a run of words a second early, into silence."""
+    words = [word(0, 600, "はい"), word(900, 1700, "よろしく"), word(1700, 2900, "お願いします"), word(3900, 5000, "トレーナー"), word(5000, 5500, "さん")]
+    drifted = [{"start": 0, "end": 5500, "text": "はいよろしくお願いしますトレーナーさん", "words": words}]
+    cues = segment.build_cues(drifted, peaks=waveform([(1000, 1200), (2200, 3700), (4700, 5600)]))
+    assert [(cue["start"], cue["end"], cue["source"]) for cue in cues] == [(1000, 1200, "はい"), (2200, 3700, "よろしくお願いします"), (4700, 5600, "トレーナーさん")]
+
+
+def test_a_short_stop_inside_a_sentence_does_not_start_a_new_cue():
+    """People who think while they speak stop inside their sentences; under a second that is no reason for a new cue."""
+    one = [said(["運動", "憲章", "に", "関する", "質問", "を", "受ける"], 1000, 4000)]
+    cues = segment.build_cues(one, peaks=waveform([(1000, 2200), (2900, 4000)]))
+    assert [(cue["start"], cue["end"], cue["source"]) for cue in cues] == [(1000, 4000, "運動憲章に関する質問を受ける")]
+
+
+def test_a_short_stop_after_a_clause_does_start_one():
+    one = [said(["あの", "世界", "でも", "勝て", "ない", "けど", "かわいい", "子", "を", "探し", "たい"], 1000, 4500)]
+    cues = segment.build_cues(one, peaks=waveform([(1000, 2700), (3400, 4500)]))
+    assert [(cue["start"], cue["end"], cue["source"]) for cue in cues] == [(1000, 2700, "あの世界でも勝てないけど"), (3400, 4500, "かわいい子を探したい")]

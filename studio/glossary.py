@@ -11,6 +11,7 @@ The dictionaries of the previous program are imported once so nothing the user b
 from __future__ import annotations
 
 import difflib
+import functools
 import json
 import re
 import threading
@@ -167,19 +168,53 @@ def candidates(cues: list[dict], terms: list[dict], limit: int = 60) -> list[dic
     return sorted(result, key=lambda item: -item["count"])[:limit]
 
 
+@functools.lru_cache(maxsize=4096)
+def _words(text: str) -> tuple[tuple[int, str, str], ...]:
+    """(offset, word, kind) for every word of a text; empty when the word splitter is not there."""
+    try:
+        from .segment import tokenizer
+        position, result = 0, []
+        for token in tokenizer().tokenize(text):
+            result.append((position, token.surface, token.part_of_speech.split(",")[0]))
+            position += len(token.surface)
+        return tuple(result)
+    except Exception:  # noqa: BLE001
+        return ()
+
+
+def occurrences(text: str, source: str) -> list[int]:
+    """Where `source` stands in `text` as the word it is - not where the same letters happen to meet.
+
+    作ったわけです contains the letters of たわけ ("fool"), made of the end of one word and another word. A term counts
+    only where the text is read there the way the term reads on its own."""
+    found, start = [], text.find(source)
+    alone = [(word, kind) for _, word, kind in _words(source)]
+    while start != -1:
+        inside = [(word, kind) for offset, word, kind in _words(text) if start <= offset and offset + len(word) <= start + len(source)]
+        if not alone or not _words(text) or inside == alone:
+            found.append(start)
+        start = text.find(source, start + 1)
+    return found
+
+
+def put_in(text: str, source: str, replacement: str) -> str:
+    """`text` with `replacement` wherever `source` stands as a word (see `occurrences`)."""
+    for start in reversed(occurrences(text, source)):
+        text = text[:start] + replacement + text[start + len(source):]
+    return text
+
+
 def terms_in(text: str, terms: list[dict]) -> list[dict]:
     """Glossary terms that occur in this text, without counting a short term inside a longer matched one."""
     found, covered = [], [False] * len(text)
     for term in terms:
-        if term["kind"] != "term":
+        if term["kind"] != "term" or term["source"] not in text:
             continue
-        start = text.find(term["source"])
-        while start != -1:
+        for start in occurrences(text, term["source"]):
             span = range(start, start + len(term["source"]))
             if not any(covered[i] for i in span):
                 for i in span:
                     covered[i] = True
                 if term not in found:
                     found.append(term)
-            start = text.find(term["source"], start + 1)
     return found
