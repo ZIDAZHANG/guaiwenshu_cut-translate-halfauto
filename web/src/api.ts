@@ -31,6 +31,14 @@ export interface Term {
   scope: "shared" | "project";
 }
 
+/** A word in the original text that looks like a name and has no fixed translation yet. */
+export interface Candidate {
+  word: string;
+  count: number;
+  cues: string[];
+  like: string;
+}
+
 export interface JobStep {
   key: string;
   label: string;
@@ -66,6 +74,8 @@ export interface Style {
   source_scale: number;
   source_color: string;
   max_chars: number;
+  cover: number;
+  cover_color: string;
 }
 
 export interface MediaInfo {

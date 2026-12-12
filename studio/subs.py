@@ -174,6 +174,14 @@ def to_ass(cues: list[dict], style: dict, media: dict | None, *, shift_ms: int =
              "Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
              style_line("Main", main_size, style["color"]), style_line("Sub", sub_size, style.get("source_color", "#E8E8E8")), "", "[Events]",
              "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
+    cover = min(60.0, max(0.0, float(style.get("cover") or 0)))
+    layer = 1 if cover else 0
+    if cover:
+        # the picture already carries subtitles: a band over the bottom of every frame hides them, ours go on top of it
+        last = max([int((media or {}).get("duration_ms") or 0)] + [cue["end"] for cue in cues]) + shift_ms + 1000
+        top, band = int(round(res_y * (1 - cover / 100))), _colour(style.get("cover_color") or "#101010")[4:]
+        lines.append(f"Dialogue: 0,{ass_clock(0)},{ass_clock(last)},Main,,0,0,0,,"
+                     f"{{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H{band}&\\p1}}m 0 {top} l {res_x} {top} {res_x} {res_y} 0 {res_y}{{\\p0}}")
     for cue in cues:
         target, source = _ass_text(cue.get("target", ""), max_main), _ass_text(cue.get("source", ""), max_sub)
         if bilingual == "source":
@@ -185,7 +193,7 @@ def to_ass(cues: list[dict], style: dict, media: dict | None, *, shift_ms: int =
         else:
             text, first = target, "Main"
         if text:
-            lines.append(f"Dialogue: 0,{ass_clock(cue['start'] + shift_ms)},{ass_clock(cue['end'] + shift_ms)},{first},,0,0,0,,{text}")
+            lines.append(f"Dialogue: {layer},{ass_clock(cue['start'] + shift_ms)},{ass_clock(cue['end'] + shift_ms)},{first},,0,0,0,,{text}")
     return "\n".join(lines) + "\n"
 
 

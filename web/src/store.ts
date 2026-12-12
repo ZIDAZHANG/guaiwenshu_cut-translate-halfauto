@@ -2,7 +2,7 @@
 // answer (also broadcast as an event) is what updates this state, so two windows on one project stay in step.
 
 import { create } from "zustand";
-import { api, AppInfo, ChangeEvent, Cue, CueOp, Issue, IssueSummary, Job, Project, Term } from "./api";
+import { api, AppInfo, Candidate, ChangeEvent, Cue, CueOp, Issue, IssueSummary, Job, Project, Term } from "./api";
 
 export type Filter = "all" | "issues" | "untranslated";
 export type Panel = "issues" | "terms" | "style" | "project";
@@ -20,6 +20,7 @@ interface State {
   issues: Record<string, Issue[]>;
   issueSummary: IssueSummary;
   terms: Term[];
+  candidates: Candidate[];
   jobs: Record<string, Job>;
   models: { asr: boolean; llm: boolean };
   selection: string[];
@@ -33,6 +34,7 @@ interface State {
   loadApp: () => Promise<void>;
   openProject: (id: string) => Promise<void>;
   showProject: (full: any) => void;
+  loadCandidates: () => void;
   closeProject: () => void;
   onEvent: (message: any) => void;
   applyChange: (change: ChangeEvent) => void;
@@ -53,6 +55,7 @@ interface State {
 const emptySummary: IssueSummary = { error: 0, warn: 0, info: 0, cues: 0 };
 const byTime = (a: Cue, b: Cue) => a.start - b.start || a.end - b.end || (a.id < b.id ? -1 : 1);
 let toastId = 0;
+let candidateTimer = 0;
 
 export const useApp = create<State>((set, get) => ({
   app: null,
@@ -61,6 +64,7 @@ export const useApp = create<State>((set, get) => ({
   issues: {},
   issueSummary: emptySummary,
   terms: [],
+  candidates: [],
   jobs: {},
   models: { asr: false, llm: false },
   selection: [],
@@ -97,6 +101,7 @@ export const useApp = create<State>((set, get) => ({
       issues: full.issues,
       issueSummary: full.issue_summary,
       terms: full.terms,
+      candidates: [],
       jobs,
       selection: [],
       anchor: null,
@@ -104,6 +109,22 @@ export const useApp = create<State>((set, get) => ({
       filter: "all",
       search: "",
     });
+    get().loadCandidates();
+  },
+
+  // Names without a fixed translation are looked for a moment after the text last changed, not on every keystroke.
+  loadCandidates: () => {
+    window.clearTimeout(candidateTimer);
+    candidateTimer = window.setTimeout(async () => {
+      const project = get().project;
+      if (!project) return;
+      try {
+        const result = await api<{ candidates: Candidate[] }>(`/projects/${project.id}/terms/candidates`);
+        if (get().project?.id === project.id) set({ candidates: result.candidates });
+      } catch {
+        /* a suggestion list: nothing to report when it cannot be made */
+      }
+    }, 600);
   },
 
   openProject: async (id) => {
@@ -116,7 +137,7 @@ export const useApp = create<State>((set, get) => ({
   },
 
   closeProject: () => {
-    set({ project: null, cues: [], issues: {}, issueSummary: emptySummary, selection: [], editing: null });
+    set({ project: null, cues: [], issues: {}, issueSummary: emptySummary, candidates: [], selection: [], editing: null });
     void get().loadApp();
   },
 
@@ -129,6 +150,7 @@ export const useApp = create<State>((set, get) => ({
       const fresh = new Map(change.upsert.map((cue) => [cue.id, cue]));
       cues = cues.filter((cue) => !gone.has(cue.id) && !fresh.has(cue.id)).concat(change.upsert);
       cues.sort(byTime);
+      state.loadCandidates();
     }
     const alive = new Set(cues.map((cue) => cue.id));
     set({

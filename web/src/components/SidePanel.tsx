@@ -47,6 +47,7 @@ function Issues() {
   const selection = useApp((state) => state.selection);
   const project = useApp((state) => state.project)!;
   const engine = useApp((state) => state.app?.settings.translate.engine);
+  const candidates = useApp((state) => state.candidates);
   const flagged = useMemo(() => cues.map((cue, index) => ({ cue, index, list: issues[cue.id] })).filter((item) => item.list?.length), [cues, issues]);
   const byFix = (fix: string) => flagged.filter((item) => item.list!.some((issue) => issue.fix === fix)).map((item) => item.cue.id);
   const toTranslate = byFix("translate");
@@ -94,6 +95,11 @@ function Issues() {
           <Sparkles /> AI 复查{selection.length > 1 ? `选中的 ${selection.length} 句` : ""}
         </button>
       </div>
+      {candidates.length > 0 && (
+        <button className="btn ghost" style={{ marginBottom: 8 }} onClick={() => useApp.getState().set({ panel: "terms" })}>
+          <BookOpen /> 有 {candidates.length} 个像名字的词还没有固定译法，去“术语”里定一下
+        </button>
+      )}
       {flagged.length === 0 && <div className="empty">没有发现需要处理的问题。</div>}
       {flagged.slice(0, 300).map(({ cue, index, list }) => (
         <div key={cue.id} className={`issue ${selection.includes(cue.id) ? "on" : ""}`} onClick={() => goToCue(cue)}>
@@ -138,15 +144,20 @@ function Terms() {
   const [draft, setDraft] = useState({ source: "", target: "", kind: "term" as Term["kind"], scope: "shared" as Term["scope"] });
   const [query, setQuery] = useState("");
   const [pending, setPending] = useState<{ ids: string[]; word: string } | null>(null);
+  const candidates = useApp((state) => state.candidates);
+  const [names, setNames] = useState<Record<string, string>>({});
+  const [visits, setVisits] = useState<Record<string, number>>({});
+  const [allCandidates, setAllCandidates] = useState(false);
   const shown = terms.filter((term) => !query || term.source.includes(query) || term.target.includes(query));
 
-  const save = async (term: Partial<Term>) => {
+  const save = async (term: Partial<Term>, fromForm = true) => {
     const state = useApp.getState();
     try {
       const result = await api<any>(`/projects/${project.id}/terms`, "POST", term);
       state.set({ terms: result.terms, issues: result.issues, issueSummary: result.issue_summary });
-      if (result.affected.length) setPending({ ids: result.affected, word: term.source! });
-      setDraft({ ...draft, source: "", target: "" });
+      if (result.affected.length) setPending({ ids: result.affected, word: term.kind === "asr_fix" ? term.target! : term.source! });
+      if (fromForm) setDraft({ ...draft, source: "", target: "" });
+      state.loadCandidates();
     } catch (error) {
       state.toast((error as Error).message, "error");
     }
@@ -154,6 +165,14 @@ function Terms() {
   const remove = async (term: Term) => {
     const result = await api<any>(`/projects/${project.id}/terms/${term.id}`, "DELETE");
     useApp.getState().set({ terms: result.terms, issues: result.issues, issueSummary: result.issue_summary });
+    useApp.getState().loadCandidates();
+  };
+  // each click on a suggested word shows its next occurrence
+  const visit = (word: string, ids: string[]) => {
+    const turn = (visits[word] ?? -1) + 1;
+    const cue = useApp.getState().cues.find((item) => item.id === ids[turn % ids.length]);
+    if (cue) goToCue(cue);
+    setVisits({ ...visits, [word]: turn });
   };
   const importFile = async () => {
     const { path } = await api<{ path: string }>("/dialog", "POST", { kind: "glossary", title: "选择词典文件（旧版的 translation_glossary.json、dict_gpt.txt、dict_pre.txt 都可以）" });
@@ -209,6 +228,50 @@ function Terms() {
           <button className="btn ghost" onClick={() => setPending(null)}>
             不用
           </button>
+        </div>
+      )}
+      {candidates.length > 0 && (
+        <div className="candidates">
+          <h3 style={{ marginTop: 0 }}>像是名字的词，还没有固定译法（{candidates.length}）</h3>
+          <div className="muted" style={{ fontSize: 12, marginBottom: 6 }}>
+            这类词最容易前后译得不一样。点词可以跳到它出现的地方；填上译名按回车，包含它的句子可以一键重译。
+          </div>
+          {candidates.slice(0, allCandidates ? candidates.length : 8).map((candidate) => (
+            <div key={candidate.word} className="candidate">
+              <div className="row" style={{ gap: 6 }}>
+                <button className="btn ghost word" title="跳到它出现的地方（再点看下一处）" onClick={() => visit(candidate.word, candidate.cues)}>
+                  {candidate.word}
+                </button>
+                <span className="muted" style={{ fontSize: 12 }}>
+                  {candidate.count} 处
+                </span>
+                <input
+                  className="field grow"
+                  placeholder="固定译法"
+                  value={names[candidate.word] ?? ""}
+                  onChange={(event) => setNames({ ...names, [candidate.word]: event.target.value })}
+                  onKeyDown={(event) =>
+                    event.key === "Enter" && (names[candidate.word] ?? "").trim() && void save({ source: candidate.word, target: names[candidate.word], kind: "term", scope: draft.scope }, false)
+                  }
+                />
+              </div>
+              {candidate.like && (
+                <div className="row" style={{ gap: 6, marginTop: 3 }}>
+                  <span className="muted" style={{ fontSize: 12 }}>
+                    和“{candidate.like}”只差一点，可能是同一个词听错了
+                  </span>
+                  <button className="btn" onClick={() => save({ source: candidate.word, target: candidate.like, kind: "asr_fix", scope: "project" }, false)}>
+                    改成“{candidate.like}”
+                  </button>
+                </div>
+              )}
+            </div>
+          ))}
+          {candidates.length > 8 && (
+            <button className="btn ghost" onClick={() => setAllCandidates(!allCandidates)}>
+              {allCandidates ? "收起" : `显示全部 ${candidates.length} 个`}
+            </button>
+          )}
         </div>
       )}
       <input className="field" style={{ width: "100%", marginBottom: 6 }} placeholder={`在 ${terms.length} 条里查找`} value={query} onChange={(event) => setQuery(event.target.value)} />
@@ -272,6 +335,13 @@ function StylePanel() {
       <div className="form-row">
         <label>离底边 {style.margin_v}</label>
         <input type="range" min={10} max={300} value={style.margin_v} onChange={(event) => update({ margin_v: Number(event.target.value) })} />
+      </div>
+      <div className="form-row">
+        <label title="画面里已经有字幕时，用一条色带盖住它，译文字幕显示在色带上">遮住底部 {style.cover ? `${style.cover}%` : "不遮"}</label>
+        <div className="row">
+          <input type="range" min={0} max={40} value={style.cover ?? 0} onChange={(event) => update({ cover: Number(event.target.value) })} />
+          <input type="color" title="色带颜色" value={style.cover_color ?? "#101010"} onChange={(event) => update({ cover_color: event.target.value })} />
+        </div>
       </div>
       <div className="form-row">
         <label>每行字数 {style.max_chars}</label>

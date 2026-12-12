@@ -100,3 +100,14 @@ def test_bilingual_layouts_switch_style_inside_one_event():
     above = subs.to_ass(CUES[:1], {**DEFAULT_STYLE, "bilingual": "above"}, LANDSCAPE)
     assert r"早安。\N{\rSub}おはようございます。" in below
     assert r"おはようございます。\N{\rMain}早安。" in above
+
+
+def test_a_band_can_cover_subtitles_that_are_already_in_the_picture():
+    plain = subs.to_ass(CUES, DEFAULT_STYLE, LANDSCAPE)
+    covered = subs.to_ass(CUES, {**DEFAULT_STYLE, "cover": 20}, LANDSCAPE)
+    band = [row for row in covered.splitlines() if "\\p1" in row]
+    assert "\\p1" not in plain and len(band) == 1
+    assert band[0].startswith("Dialogue: 0,0:00:00.00,") and "m 0 864 l 1920 864 1920 1080 0 1080" in band[0]        # the lowest fifth of 1080
+    texts = [row for row in covered.splitlines() if row.startswith("Dialogue:") and "\\p1" not in row]
+    assert texts and all(row.startswith("Dialogue: 1,") for row in texts)                                             # the text is drawn over the band
+    assert [row.split(",", 1)[1] for row in texts] == [row.split(",", 1)[1] for row in plain.splitlines() if row.startswith("Dialogue:")]

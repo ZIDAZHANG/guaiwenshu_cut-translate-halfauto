@@ -108,6 +108,18 @@ def test_a_recognition_fix_corrects_existing_text_as_one_undo_step(client, opene
     client.delete(f"/api/projects/{opened}/terms/{term['id']}")
 
 
+def test_names_without_a_fixed_translation_are_listed(client, opened):
+    first = sorted(cues_of(client, opened), key=lambda item: item["start"])[0]
+    ops(client, opened, "修改原文", [{"op": "set", "id": first["id"], "fields": {"source": first["source"] + "フルールドシュマン"}}])
+    found = client.get(f"/api/projects/{opened}/terms/candidates").json()["candidates"]
+    assert [(item["word"], item["cues"]) for item in found] == [("フルールドシュマン", [first["id"]])]
+    client.post(f"/api/projects/{opened}/terms", json={"source": "フルールドシュマン", "target": "芙蕾尔德舍曼", "kind": "term", "scope": "project"})
+    assert client.get(f"/api/projects/{opened}/terms/candidates").json()["candidates"] == []
+    client.post(f"/api/projects/{opened}/undo")
+    term = next(item for item in client.get(f"/api/projects/{opened}").json()["terms"] if item["source"] == "フルールドシュマン")
+    client.delete(f"/api/projects/{opened}/terms/{term['id']}")
+
+
 def test_overlap_is_reported_and_fixed_with_one_click(client, opened):
     first, second = sorted(cues_of(client, opened), key=lambda item: item["start"])[:2]
     change = ops(client, opened, "调整时间", [{"op": "set", "id": first["id"], "fields": {"end": second["start"] + 300}}])

@@ -296,6 +296,13 @@ async def put_term(project_id: str, body: dict):
             "issue_summary": event["issue_summary"]}
 
 
+@router.get("/projects/{project_id}/terms/candidates")
+async def term_candidates(project_id: str):
+    """Words that look like names and have no fixed translation yet."""
+    project = _project(project_id)
+    return {"candidates": await asyncio.to_thread(glossary.candidates, project.cues(), glossary.effective(project))}
+
+
 @router.delete("/projects/{project_id}/terms/{term_id}")
 async def delete_term(project_id: str, term_id: str):
     project = _project(project_id)

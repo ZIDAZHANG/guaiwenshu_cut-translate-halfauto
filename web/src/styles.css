@@ -144,6 +144,10 @@ select.field { padding-right: 4px; }
 .term-row:hover { background: var(--hover); }
 .term-row .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: text; }
 .chip { font-size: 11px; padding: 0 6px; border-radius: 8px; background: var(--raised); color: var(--muted); line-height: 16px; }
+.candidates { margin-bottom: 14px; padding: 10px 10px 6px; border: 1px solid var(--line); border-radius: 6px; background: #1e2128; }
+.candidate { padding: 3px 0; }
+.candidate .word { max-width: 46%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); padding: 0 6px; flex: none; }
+.candidate .btn, .candidate .field { height: 26px; }
 input[type="range"] { accent-color: var(--accent); width: 100%; }
 input[type="color"] { width: 34px; height: 26px; padding: 0; border: 1px solid var(--line); border-radius: 4px; background: none; }
 

@@ -6,15 +6,21 @@ recording itself knows better, so: the text comes from the recogniser, the times
 is only ever cut at a word or phrase boundary.
 
 1. `Sound` marks, per 10 ms, whether a voice stands out from the local background (and where it cannot tell).
-2. Each recognised segment is placed on its voice (`snap`): start at the onset, end where the voice stops.
+   Loudness cannot tell a voice from music, so the voice detector's map of where somebody speaks limits it.
+2. Each recognised segment is placed on its voice (`snap`): start at the onset, end where the voice stops. A last
+   syllable after a swallowed sound (…です_か) still ends the sentence; a short word the recogniser wrote into the
+   pause before it is said moves to its voice.
 3. Inside a segment the real pauses are found; the text is cut at the phrase boundary that matches each pause
    (speech is roughly even, so the share of voiced time before a pause tells how much of the text precedes it).
-4. Long runs are cut at commas; `settle` adds a short lead-in/out and a minimum display time in the free room.
+4. Long runs are cut at commas, or where a clause ends when the recogniser wrote no punctuation; `settle` adds a
+   short lead-in/out and a minimum display time in the free room.
 
-Where the sound gives no clear answer (music, noise), the recogniser's own times are used.
+Where the sound gives no clear answer (loud music, noise), the recogniser's own times are used.
 """
 
 from __future__ import annotations
+
+import functools
 
 import numpy as np
 
@@ -31,13 +37,21 @@ PAUSE = 40                 # frames of quiet that can separate two cues (400 ms)
 LONG_PAUSE = 100           # frames of quiet that always do (1 s)
 BARE_PAUSE = 60            # frames of quiet that cut text the recogniser left without punctuation
 QUIET_END = 20             # frames of quiet that end a phrase (shorter dips are consonants)
+LATE_GAP, LATE_LENGTH = 30, 30         # a last sound this soon after the voice stopped, and no longer than this, may still be part of it
+CLAUSE_END, TORN = 0.8, -0.8           # how much a clause end attracts a cut and a torn phrase repels it (1 = as much as a comma)
+SPEECH_LEAD, SPEECH_TRAIL = 20, 50     # frames before what the voice detector heard that count as the voice / after it in which it may fade out
+SPEECH_QUIET, SPEECH_SLACK = 5, 10     # frames of quiet that end the fade; frames granted when the sound never goes quiet
 LEAD_IN, LEAD_OUT, MIN_GAP, MIN_SHOW = 60, 160, 40, 700
 
 
 class Sound:
-    """Voice activity from waveform peaks, with a threshold that follows the local background."""
+    """Voice activity from waveform peaks, with a threshold that follows the local background.
 
-    def __init__(self, peaks) -> None:
+    Loudness alone cannot tell a voice from music. `speech` is where a voice detector heard somebody ([[start, end]]
+    in ms, roughly): outside it nothing counts as a voice, inside it the waveform says exactly where the voice
+    starts and stops."""
+
+    def __init__(self, peaks, speech: list[list[int]] | None = None) -> None:
         self.level = np.asarray(peaks, dtype=np.float32)
         self.total = len(self.level)
         self.active = np.zeros(self.total, dtype=bool)
@@ -50,6 +64,36 @@ class Sound:
                 threshold = max(2.0, background + 0.12 * (voice - background))
                 self.active[start:start + block] = self.level[start:start + block] > threshold
                 self.clear[start:start + block] = True
+        self.heard = None
+        if speech:
+            self.heard = np.zeros(self.total, dtype=bool)
+            for left, right in speech:
+                # a soft first syllable is easily missed, and a subtitle that comes a moment early does no harm
+                self.heard[max(0, left // STEP - SPEECH_LEAD):self._fade(min(self.total, right // STEP))] = True
+            self.active &= self.heard
+
+    def _fade(self, edge: int) -> int:
+        """Where the voice that the detector heard up to `edge` really stops.
+
+        The detector loses a voice that fades out up to half a second early. If the sound goes quiet within
+        SPEECH_TRAIL frames, the voice lasted until then; if it plays on, it is music or noise and the detector's
+        edge stands."""
+        quiet = 0
+        for position in range(edge, min(self.total, edge + SPEECH_TRAIL + SPEECH_QUIET)):
+            quiet = quiet + 1 if not self.active[position] else 0
+            if quiet >= SPEECH_QUIET:
+                return position - (SPEECH_QUIET - 1)
+        if edge + SPEECH_TRAIL + SPEECH_QUIET > self.total:
+            return self.total                    # the recording ends before the sound does
+        return edge + SPEECH_SLACK
+
+    def next_heard(self, position: int, limit: int) -> int:
+        """The first frame from `position` on where the voice detector heard somebody (`position` if it heard nobody before `limit`)."""
+        limit = min(limit, self.total)
+        if self.heard is None or position < 0 or position >= limit or self.heard[position]:
+            return position
+        ahead = np.flatnonzero(self.heard[position:limit])
+        return position + int(ahead[0]) if len(ahead) else position
 
     def reliable(self, first: int, last: int) -> bool:
         first, last = max(0, first), min(self.total, last)
@@ -97,6 +141,21 @@ class Sound:
                 return cursor - QUIET_END + 1
         return None
 
+    def late_syllable(self, end: int, limit: int) -> int:
+        """The end of the voice that seemed to stop at `end`, counting a last short sound that belongs to it.
+
+        Japanese swallows the す of です and ます: "…ですか" is heard as "…de", a gap of a fifth of a second, "ka". That
+        last sound belongs to the sentence when it comes soon, is short, and the silence after it is clearly longer
+        than the gap before it."""
+        onset = self.next_onset(end, min(limit, end + LATE_GAP))
+        if onset is None:
+            return end
+        stop = self.voice_end(onset, min(self.total, onset + LATE_LENGTH + QUIET_END))
+        if stop is None or stop > limit:
+            return end
+        quiet_needed = max(QUIET_END, (onset - end) * 3 // 2)
+        return stop if self.next_onset(stop, min(self.total, stop + quiet_needed)) is None else end
+
     def last_sound(self, position: int, limit: int) -> int | None:
         for cursor in range(min(self.total - 1, position), max(0, limit) - 1, -1):
             if self.active[cursor] and cursor > 0 and self.active[cursor - 1]:
@@ -126,25 +185,47 @@ class Sound:
 _tokenizer = None
 
 
-def _japanese_starts(text: str) -> set[int]:
-    """Character offsets where a new phrase (bunsetsu) starts, so a cut never lands inside a word."""
+def tokenizer():
+    """The Japanese word splitter, made on first use (raises when it is not installed)."""
     global _tokenizer
+    if _tokenizer is None:
+        from janome.tokenizer import Tokenizer
+        _tokenizer = Tokenizer()
+    return _tokenizer
+
+
+@functools.lru_cache(maxsize=2048)
+def _phrases(text: str) -> tuple[frozenset[int], tuple[tuple[int, float], ...]]:
+    """The phrase (bunsetsu) starts of a Japanese text, and how good each is as a place to change subtitles:
+    above 0 right after a clause (…けど, …から, …よね), below 0 where the cut would tear a word from the verb or
+    noun it belongs to (…を, …の)."""
     try:
-        if _tokenizer is None:
-            from janome.tokenizer import Tokenizer
-            _tokenizer = Tokenizer()
-        starts, position, previous = set(), 0, None
-        for token in _tokenizer.tokenize(text):
+        starts, lean, position, previous = set(), {}, 0, None
+        for token in tokenizer().tokenize(text):
             major, minor = (token.part_of_speech.split(",") + ["*"])[:2]
             attached = major in ("助詞", "助動詞", "記号") or minor in ("接尾", "非自立")
             compound = previous is not None and ((previous[0] == "名詞" and major == "名詞" and previous[1] != "接尾") or previous[0] == "接頭詞")
             if position and not attached and not compound:
                 starts.add(position)
-            previous = (major, minor)
+                if previous[0] == "助詞" and previous[1] in ("接続助詞", "終助詞"):
+                    lean[position] = CLAUSE_END / 2 if previous[2] == "と" else CLAUSE_END       # と is as often "that" as "when"
+                elif previous[0] == "助詞" and previous[2] in ("を", "の") and previous[1] in ("格助詞", "連体化"):
+                    lean[position] = TORN
+            previous = (major, minor, token.surface)
             position += len(token.surface)
-        return starts
+        return frozenset(starts), tuple(lean.items())
     except Exception:  # noqa: BLE001 - without the tokenizer, cuts fall back to punctuation only
-        return set()
+        return frozenset(), ()
+
+
+def _japanese_starts(text: str) -> set[int]:
+    """Character offsets where a new phrase starts, so a cut never lands inside a word."""
+    return set(_phrases(text)[0])
+
+
+def leanings(text: str, language: str) -> dict[int, float]:
+    """offset -> preference for cutting there, for the places grammar has an opinion about (see `_phrases`)."""
+    return dict(_phrases(text)[1]) if language in ("ja", "zh", "yue") else {}
 
 
 def boundaries(text: str, words: list[dict], language: str) -> dict[int, int]:
@@ -191,7 +272,7 @@ def _time_at(fraction: float, islands: list[tuple[int, int]]) -> int:
 def _cut_by_sound(text: str, words: list[dict], first: int, last: int, sound: Sound, language: str) -> list[dict]:
     """Pieces {start, end, text} of one recognised segment whose voice runs over frames [first, last)."""
     islands = sound.islands(first, last) or [(first, last)]
-    allowed, mass = boundaries(text, words, language), _mass(text)
+    allowed, lean, mass = boundaries(text, words, language), leanings(text, language), _mass(text)
     total_mass, total_voiced = int(mass[-1]), sum(end - start for start, end in islands)
     punctuated = any(strength for strength in allowed.values())
     cuts: list[tuple[int, int]] = []           # (text offset, index of the first island after the cut)
@@ -202,11 +283,11 @@ def _cut_by_sound(text: str, words: list[dict], first: int, last: int, sound: So
         candidates = [offset for offset in allowed if offset > floor_offset and 0 < mass[offset] < total_mass]
         if not candidates:
             break
-        best = min(candidates, key=lambda offset: abs(mass[offset] - target) - 1.5 * allowed[offset])
+        best = min(candidates, key=lambda offset: abs(mass[offset] - target) - 1.5 * (allowed[offset] + lean.get(offset, 0.0)))
         if abs(mass[best] - target) > max(4.0, 0.3 * total_mass):
             continue                             # nothing in the text matches this pause: leave it inside the cue
         pause = islands[index + 1][0] - islands[index][1]
-        if pause >= LONG_PAUSE or allowed[best] == 2 or (not punctuated and pause >= BARE_PAUSE):
+        if pause >= LONG_PAUSE or allowed[best] == 2 or (pause >= BARE_PAUSE and (allowed[best] == 1 or not punctuated)):
             cuts.append((best, index + 1))
             floor_offset = best
     pieces, offset, island = [], 0, 0
@@ -253,8 +334,10 @@ def _cut_long(piece: dict, sound: Sound, language: str) -> list[dict]:
     options = sentence or [offset for offset in allowed if min(mass[offset], total - mass[offset]) >= 5]
     if not options:
         return [piece]
-    # the most even cut, but a comma is worth a clearly uneven one: a clause kept whole reads and translates better
-    best = min(options, key=lambda offset: abs(mass[offset] - total / 2) - max(4.0, 0.3 * total) * allowed[offset])
+    # the most even cut, but a comma or the end of a clause is worth a clearly uneven one: a clause kept whole reads
+    # and translates better (and text without any punctuation still has clauses)
+    lean = leanings(text, language)
+    best = min(options, key=lambda offset: abs(mass[offset] - total / 2) - max(4.0, 0.3 * total) * (allowed[offset] + lean.get(offset, 0.0)))
     voiced_total = sum(end - start for start, end in islands)
     moment = sound.softest(_time_at(mass[best] / total, islands)) if voiced_total else islands[0][0]
     moment = min(max(moment, islands[0][0] + 20), islands[-1][1] - 20)
@@ -293,11 +376,13 @@ def _cut_by_words(words: list[dict]) -> list[dict]:
     return [{"start": piece[0]["s"], "end": piece[-1]["e"], "text": "".join(word["w"] for word in piece).strip()} for piece in pieces]
 
 
-def build_cues(segments: list[dict], *, peaks=None, terms: list[dict] | None = None, language: str = "ja",
+def build_cues(segments: list[dict], *, peaks=None, speech: list[list[int]] | None = None, terms: list[dict] | None = None, language: str = "ja",
                floor: int = 0, ceiling: int | None = None) -> list[dict]:
     """Cues (without ids) from recogniser segments: {start, end, text, words: [{s, e, w, p}], logprob, no_speech, ratio} in ms."""
-    sound = Sound(peaks) if peaks is not None and len(peaks) else None
+    sound = Sound(peaks, speech) if peaks is not None and len(peaks) else None
     segments = sorted(segments, key=lambda item: (item["start"], item["end"]))
+    if sound is not None:
+        segments = _without_echoes(segments, sound)
     edges = [{"start": item["start"], "end": item["end"]} for item in segments]
     if sound is not None:
         edges = snap(edges, sound, floor=floor, ceiling=ceiling)
@@ -324,6 +409,20 @@ def build_cues(segments: list[dict], *, peaks=None, terms: list[dict] | None = N
     return cues
 
 
+def _without_echoes(segments: list[dict], sound: Sound) -> list[dict]:
+    """Drops a short word the recogniser wrote twice: once on its own into the silence before it is said, and again
+    as the beginning of the next segment ("じゃあ" / "じゃあ、明日の午後に…")."""
+    bare = [("".join(char for char in item["text"] if char not in PUNCTUATION), item) for item in segments]
+    kept = []
+    for index, (text, item) in enumerate(bare):
+        following = bare[index + 1][0] if index + 1 < len(bare) else ""
+        echo = 0 < len(text) <= 8 and len(following) > len(text) and following.startswith(text)
+        if echo and sound.reliable(item["start"] // STEP, item["end"] // STEP) and not sound.active[item["start"] // STEP:item["end"] // STEP].any():
+            continue
+        kept.append(item)
+    return kept
+
+
 def snap(cues: list[dict], sound: Sound, *, floor: int = 0, ceiling: int | None = None) -> list[dict]:
     """Put each item's start on the onset of its voice and its end where the voice stops. Marks what it could place."""
     cues = sorted(cues, key=lambda cue: (cue["start"], cue["end"]))
@@ -336,23 +435,40 @@ def snap(cues: list[dict], sound: Sound, *, floor: int = 0, ceiling: int | None 
             previous_end = last
             continue
         next_first, next_last = raw[index + 1] if index + 1 < len(cues) else (top, top)
-        # --- start: never before the previous item's voice has ended
-        origin = max(first, previous_end)
+        # --- start: never before the previous item's voice has ended, and not in music or noise that comes before the voice
+        origin = sound.next_heard(max(first, previous_end), last - 10)
         if origin < sound.total and sound.active[origin:origin + 3].all():
             start = sound.voice_start(origin, max(previous_end, origin - 150)) if previous_end < origin else origin
         else:
             start = sound.next_onset(origin, min(last, origin + 300))
+            if start is None and not sound.active[origin:last].any():
+                # nothing sounds in this item's own time: the recogniser wrote a short word ("はい") into the pause before
+                # it is said. It is the next voice - if that leaves the following item a voice of its own.
+                ahead = sound.next_onset(last, min(top, last + LONG_PAUSE, next_last - QUIET_END))
+                stop = sound.voice_end(ahead, min(top, next_last - QUIET_END)) if ahead is not None else None
+                if stop is not None and sound.next_onset(stop, min(top, next_last + PAUSE)) is not None:
+                    cue["start"], cue["end"], cue["snapped"] = ahead * STEP, stop * STEP, True
+                    previous_end = stop
+                    continue
             start = origin if start is None else start
         # --- end: follow the voice past the recognised end (the next item's first word usually claims that time)
         probe = max(start + 1, last - 1)
-        if sound.active[max(start, probe - 3):probe + 1].any():
-            limit = min(top, max(next_first, min(next_first + 60, next_last - 20)), last + 300)
-            end = sound.voice_end(probe, limit)
+        voiced = probe if sound.active[max(start, probe - 3):probe + 1].any() else None
+        sounded = None
+        if voiced is None:
+            sounded = sound.last_sound(probe, start)
+            resumed = sound.next_onset(probe, min(top, probe + QUIET_END))
+            if sounded is not None and resumed is not None and resumed - sounded < QUIET_END:
+                voiced = resumed                 # the recognised end fell into the gap of a consonant: the voice goes on
+        limit = min(top, max(next_first, min(next_first + 60, next_last - 20)), last + 300)
+        if voiced is not None:
+            end = sound.voice_end(voiced, limit)
             if end is None:                      # no pause before the next item: the speech is continuous, keep the boundary
                 end = min(next_first, top) if next_first > start + 10 else last
+            else:
+                end = sound.late_syllable(end, limit)
         else:
-            sounded = sound.last_sound(probe, start)
-            end = (sounded + 1) if sounded is not None else last
+            end = sound.late_syllable(sounded + 1, limit) if sounded is not None else last
         end = max(start + 10, end)
         cue["start"], cue["end"], cue["snapped"] = start * STEP, end * STEP, True
         previous_end = end

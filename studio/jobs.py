@@ -319,8 +319,8 @@ async def recognise(project: Project, job: Job, settings: dict) -> dict:
         segments = await asyncio.to_thread(recognizer.transcribe, wav, block["start"], block["end"], language=language, prompt=settings["asr"].get("prompt", ""),
                                            cancel=job.cancel, on_progress=progress)
         recognizer.last_used = time.monotonic()
-        cues = segment.settle(segment.build_cues(segments, peaks=peaks, terms=terms, language=language, floor=block["start"], ceiling=block["end"]),
-                              floor=block["start"], ceiling=block["end"])
+        cues = segment.settle(segment.build_cues(segments, peaks=peaks, speech=project.meta("speech") or None, terms=terms, language=language,
+                                                 floor=block["start"], ceiling=block["end"]), floor=block["start"], ceiling=block["end"])
         if cues:
             job.hub.publish(change_event(project, project.apply("识别语音", [{"op": "add", "cue": cue} for cue in cues], undoable=False)))
             added += len(cues)
@@ -355,8 +355,8 @@ async def recognise_range(project: Project, job: Job, settings: dict, cue_ids: l
     segments = await asyncio.to_thread(recognizer.transcribe, wav, listen_from, listen_to, language=language, prompt=settings["asr"].get("prompt", ""),
                                        cancel=job.cancel, on_progress=lambda value: job.update(progress=value * (0.5 if then_translate else 1.0)))
     peaks = np.frombuffer(project.media_path("peaks.u8").read_bytes(), dtype=np.uint8)
-    fresh = segment.settle(segment.build_cues(segments, peaks=peaks, terms=glossary.effective(project), language=language, floor=listen_from, ceiling=listen_to),
-                           floor=before + 40 if before else 0, ceiling=after - 40)
+    fresh = segment.settle(segment.build_cues(segments, peaks=peaks, speech=project.meta("speech") or None, terms=glossary.effective(project), language=language,
+                                              floor=listen_from, ceiling=listen_to), floor=before + 40 if before else 0, ceiling=after - 40)
     if not fresh:
         return {"replaced": 0, "note": "这一段没有识别到说话声，原来的字幕没有改动。"}
     change = project.apply(f"重新识别 {len(chosen) or 1} 句", [{"op": "del", "id": cue["id"]} for cue in chosen] + [{"op": "add", "cue": cue} for cue in fresh])

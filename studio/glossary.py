@@ -10,8 +10,11 @@ The dictionaries of the previous program are imported once so nothing the user b
 
 from __future__ import annotations
 
+import difflib
 import json
+import re
 import threading
+from collections import Counter
 from pathlib import Path
 
 from . import paths
@@ -109,6 +112,59 @@ def apply_asr_fixes(text: str, terms: list[dict]) -> str:
         if term["kind"] == "asr_fix" and term["source"] in text:
             text = text.replace(term["source"], term["target"])
     return text
+
+
+_NAME = re.compile(r"[ァ-ヴー]{3,}")
+_KANJI = re.compile(r"[一-龯々]")
+_common: dict[str, bool] = {}
+
+
+def _is_common(word: str) -> bool:
+    """A katakana word every dictionary has (トレーナー, ランダムボイス) needs no fixed translation; a name does."""
+    if word not in _common:
+        try:
+            from .segment import tokenizer
+            _common[word] = all(token.node_type != "UNKNOWN" for token in tokenizer().tokenize(word))
+        except Exception:  # noqa: BLE001 - without the tokenizer nothing can be told apart: suggest nothing
+            _common[word] = True
+    return _common[word]
+
+
+def _alike(a: str, b: str) -> float:
+    if min(len(a), len(b)) < 4 or abs(len(a) - len(b)) > 2:
+        return 0.0
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def candidates(cues: list[dict], terms: list[dict], limit: int = 60) -> list[dict]:
+    """Words in the original text that look like names or jargon and have no fixed translation yet.
+
+    These are what a translation model writes differently from line to line. Each comes with how often it occurs,
+    where, and `like`: a more frequent word or a glossary name it differs from by a sound or two (probably the
+    same name misheard)."""
+    seen: dict[str, list[tuple[str, str]]] = {}        # katakana run -> [(cue id, the character after it)]
+    for cue in cues:
+        text = cue["source"]
+        for match in _NAME.finditer(text):
+            seen.setdefault(match.group(), []).append((cue["id"], text[match.end():match.end() + 1]))
+    counts: Counter[str] = Counter()
+    where: dict[str, list[str]] = {}
+    for run, places in seen.items():
+        if _is_common(run):
+            continue
+        tails = {tail for _, tail in places}
+        tail = next(iter(tails)) if len(places) >= 2 and len(tails) == 1 else ""
+        word = run + tail if _KANJI.match(tail or " ") else run          # モブウマ + 娘, every time: that is the word
+        counts[word], where[word] = len(places), [cue_id for cue_id, _ in places]
+    fixed = [term["source"] for term in terms]
+    names = [word for word in counts if not any(word in source for source in fixed)]
+    known = [term["source"] for term in terms if term["kind"] == "term" and _NAME.fullmatch(term["source"])]
+    result = []
+    for word in names:
+        rivals = [other for other in names if other != word and counts[other] >= counts[word]] + known
+        best = max(rivals, key=lambda other: _alike(word, other), default="")
+        result.append({"word": word, "count": counts[word], "cues": where[word][:50], "like": best if best and _alike(word, best) >= 0.75 else ""})
+    return sorted(result, key=lambda item: -item["count"])[:limit]
 
 
 def terms_in(text: str, terms: list[dict]) -> list[dict]:

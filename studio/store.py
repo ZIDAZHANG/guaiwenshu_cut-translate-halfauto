@@ -41,6 +41,7 @@ DEFAULT_STYLE = {
     "font": "Microsoft YaHei", "size": 58, "bold": True, "color": "#FFFFFF", "outline_color": "#101010", "outline": 3.0, "shadow": 0.0,
     "margin_v": 48, "bilingual": "none",   # none | below (original under the translation) | above
     "source_scale": 0.62, "source_color": "#E8E8E8", "max_chars": 22,
+    "cover": 0, "cover_color": "#101010",  # percent of the picture height covered at the bottom (subtitles already in the picture)
 }
 
 
